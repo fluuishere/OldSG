@@ -1,0 +1,671 @@
+-- MovementAbilities: SpeedBoost + SuperJump
+
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+
+---------------------------------------------------------------- CONFIG
+local BOOST_MULTIPLIER = 2
+local SUPER_JUMP_MULTIPLIER = 3
+local DETECT_RANGE = 4
+local FALL_SPEED_CAP = 500
+local QUICK_UNEQUIP_WINDOW = 0.5
+local SIDEWAYS_THRESHOLD = 0.5
+local FIRST_PERSON_DISTANCE = 1
+local JUMP_DETECT_WINDOW = 0.25
+local EMOTE_WINDOW = 2 -- seconds after an emote during which the tool steps still count
+local TOOL_ANIM_GRACE = 0.25 -- animations starting this close to a tool equip/unequip are tool animations, not emotes
+local EMOTE_LEAD_TIME = 0.1 -- an emote must start at least this long before an equip to count: tool equip animations start only a frame or two before the tool parents
+local ARM_EXPIRE = 5 -- armed abilities expire if not used within this many seconds
+local DEBUG = true
+
+---------------------------------------------------------------- STATE
+local player = Players.LocalPlayer
+local camera = workspace.CurrentCamera
+
+local character = nil
+local humanoid = nil
+local animator = nil
+
+local baseWalkSpeed = 16
+local boostActive = false
+local lastToolEquipTime = 0
+local lastToolChangeTime = 0
+local lastAirTime = 0
+
+local connections = {}
+local activeEmotes = {}
+
+-- Armed abilities: completed sequences, used on the next qualifying jump
+local boostArmed = false
+local superJumpArmed = false -- stays armed until the tool is unequipped
+local armedTime = 0
+local lastEmoteActiveTime = 0
+local lastEmoteStartTime = 0
+
+local pendingSpeedJump = false
+local pendingSpeedJumpUntil = 0
+
+---------------------------------------------------------------- HELPERS
+local function dbg(...)
+	if DEBUG then
+		print("[Movement]", ...)
+	end
+end
+
+local function addConnection(connection)
+	table.insert(connections, connection)
+	return connection
+end
+
+local function disconnectAll()
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	table.clear(connections)
+end
+
+local function resetAbilities(reason)
+	dbg("reset abilities:", reason or "")
+	boostArmed = false
+	superJumpArmed = false
+	armedTime = 0
+	pendingSpeedJump = false
+	pendingSpeedJumpUntil = 0
+end
+
+local function pruneEmotes()
+	for track in pairs(activeEmotes) do
+		if not track.IsPlaying then
+			activeEmotes[track] = nil
+		end
+	end
+end
+
+-- Drop emote tracks that started too close to now: they are almost
+-- certainly tool equip animations that slipped in just before the
+-- Tool was parented to the character.
+local function purgeYoungEmotes()
+	local now = os.clock()
+
+	for track, startTime in pairs(activeEmotes) do
+		if now - startTime < TOOL_ANIM_GRACE then
+			activeEmotes[track] = nil
+		end
+	end
+end
+
+-- A real emote only opens the window once it has been playing for a
+-- moment; instant blips from tool animations never qualify.
+local function hasSettledEmote()
+	pruneEmotes()
+
+	local now = os.clock()
+
+	for _, startTime in pairs(activeEmotes) do
+		if now - startTime >= TOOL_ANIM_GRACE then
+			return true
+		end
+	end
+
+	return false
+end
+
+local function isHoldingTool()
+	return character ~= nil and character:FindFirstChildOfClass("Tool") ~= nil
+end
+
+local function isGrounded()
+	return humanoid ~= nil and humanoid.FloorMaterial ~= Enum.Material.Air
+end
+
+local function isInFirstPerson()
+	local head = character and character:FindFirstChild("Head")
+
+	if not head or not head:IsA("BasePart") then
+		return false
+	end
+
+	return (camera.CFrame.Position - head.Position).Magnitude <= FIRST_PERSON_DISTANCE
+end
+
+local function isLockedMode()
+	return isInFirstPerson()
+		or UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
+end
+
+local function isMovingSideways()
+	if not humanoid then
+		return false
+	end
+
+	local moveDir = humanoid.MoveDirection
+
+	if moveDir.Magnitude < 0.1 then
+		return false
+	end
+
+	local look = camera.CFrame.LookVector
+	local flatLook = Vector3.new(look.X, 0, look.Z)
+
+	if flatLook.Magnitude < 0.001 then
+		return false
+	end
+
+	local dot = math.abs(moveDir.Unit:Dot(flatLook.Unit))
+	return dot <= SIDEWAYS_THRESHOLD
+end
+
+local function isBackToWall()
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if not hrp or not hrp:IsA("BasePart") then
+		return false
+	end
+
+	local backDirection = -hrp.CFrame.LookVector
+
+	local rayParams = RaycastParams.new()
+	rayParams.FilterType = Enum.RaycastFilterType.Exclude
+	rayParams.FilterDescendantsInstances = { character }
+
+	return workspace:Raycast(
+		hrp.Position,
+		backDirection * DETECT_RANGE,
+		rayParams
+	) ~= nil
+end
+
+---------------------------------------------------------------- EMOTE DETECTION
+local CORE_ANIMATION_NAMES = {
+	idle = true,
+	walk = true,
+	run = true,
+	jump = true,
+	fall = true,
+	climb = true,
+	sit = true,
+	swim = true,
+	swimidle = true,
+	landing = true,
+	gettingup = true,
+	platformstand = true,
+	died = true,
+	toolnone = true,
+	toolslash = true,
+	toollunge = true,
+	toolnothing = true,
+	walkanim = true,
+	runanim = true,
+	jumpanim = true,
+	fallanim = true,
+	climbanim = true,
+	sitanim = true,
+	swimanim = true,
+	swimidleanim = true,
+}
+
+local function isCoreTrack(track)
+	if CORE_ANIMATION_NAMES[string.lower(track.Name)] then
+		return true
+	end
+
+	local anim = track.Animation
+	local parent = anim and anim.Parent
+
+	if parent and CORE_ANIMATION_NAMES[string.lower(parent.Name)] then
+		return true
+	end
+
+	return false
+end
+
+local function isToolTrack(track)
+	local anim = track.Animation
+	return anim ~= nil and anim:FindFirstAncestorWhichIsA("Tool") ~= nil
+end
+
+local function canStartEmote()
+	if not humanoid or humanoid.Health <= 0 then
+		return false
+	end
+
+	local state = humanoid:GetState()
+
+	-- A real emote can only start while grounded, not mid-jump.
+	-- Jump and fall animations are blocked here by state; core
+	-- movement animations are blocked by name, and tool animations
+	-- by the tool checks. Emotes played right after landing count:
+	-- they are real emotes, and rejecting them made the sequence
+	-- fail on every retry.
+	if state == Enum.HumanoidStateType.Jumping
+		or state == Enum.HumanoidStateType.Freefall then
+		dbg("emote blocked: humanoid state", state.Name)
+		return false
+	end
+
+	if not isGrounded() then
+		dbg("emote blocked: not grounded")
+		return false
+	end
+
+	return true
+end
+
+---------------------------------------------------------------- BOOST
+local function endBoost()
+	if boostActive then
+		boostActive = false
+
+		if humanoid and humanoid.Health > 0 then
+			humanoid.WalkSpeed = baseWalkSpeed
+		end
+	end
+end
+
+local function applyBoost()
+	if not humanoid or humanoid.Health <= 0 then
+		return
+	end
+
+	dbg("BOOST APPLIED")
+
+	boostActive = true
+	boostArmed = false
+	humanoid.WalkSpeed = baseWalkSpeed * BOOST_MULTIPLIER
+end
+
+local function updateBoostSpeed()
+	if not humanoid or not humanoid.Parent or humanoid.Health <= 0 then
+		return
+	end
+
+	if not boostActive then
+		return
+	end
+
+	local state = humanoid:GetState()
+
+	local shouldBoost =
+		(state == Enum.HumanoidStateType.Jumping
+			or state == Enum.HumanoidStateType.Freefall)
+		and isLockedMode()
+		and isMovingSideways()
+
+	humanoid.WalkSpeed = shouldBoost
+		and (baseWalkSpeed * BOOST_MULTIPLIER)
+		or baseWalkSpeed
+end
+
+---------------------------------------------------------------- SUPER JUMP
+local function superJump()
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	if not hrp or not hrp:IsA("BasePart") or not humanoid then
+		return
+	end
+
+	local jumpPower
+
+	if humanoid.UseJumpPower then
+		jumpPower = humanoid.JumpPower
+	else
+		jumpPower = math.sqrt(2 * workspace.Gravity * humanoid.JumpHeight)
+	end
+
+	dbg("SUPER JUMP APPLIED")
+
+	-- The super jump stays armed: it can be used repeatedly for as
+	-- long as the tool remains equipped. Only unequipping disarms it.
+
+	local velocity = hrp.AssemblyLinearVelocity
+
+	hrp.AssemblyLinearVelocity = Vector3.new(
+		velocity.X,
+		jumpPower * SUPER_JUMP_MULTIPLIER,
+		velocity.Z
+	)
+end
+
+---------------------------------------------------------------- EMOTE EVENTS
+local function onEmoteStopped(track)
+	activeEmotes[track] = nil
+end
+
+local function onAnimationPlayed(track)
+	if not track then
+		return
+	end
+
+	if isCoreTrack(track) then
+		dbg("ignored core track:", track.Name)
+		return
+	end
+
+	if isToolTrack(track) then
+		dbg("ignored tool track:", track.Name)
+		return
+	end
+
+	-- Any animation owned by the character itself (the Animate script
+	-- and its custom-named tracks like IdleAnim or ToolNoneAnim) is
+	-- locomotion or toolplay, never an emote. Real emotes from the
+	-- emote menu are not descendants of the character.
+	local anim = track.Animation
+	if anim and character and anim:IsDescendantOf(character) then
+		dbg("ignored character-owned track:", track.Name)
+		return
+	end
+
+	if not canStartEmote() then
+		return
+	end
+
+	-- Ignore animations that start right after a tool equip/unequip:
+	-- those are tool transition animations, not emotes.
+	if os.clock() - lastToolChangeTime < TOOL_ANIM_GRACE then
+		dbg("emote rejected: too close to tool change:", track.Name)
+		return
+	end
+
+	dbg("emote detected:", track.Name)
+
+	-- Any emote counts. Playing it opens the EMOTE_WINDOW during
+	-- which the tool steps arm the boost and the super jump.
+	activeEmotes[track] = os.clock()
+	lastEmoteStartTime = os.clock()
+
+	local stoppedConnection
+	stoppedConnection = track.Stopped:Connect(function()
+		if stoppedConnection then
+			stoppedConnection:Disconnect()
+		end
+
+		onEmoteStopped(track)
+	end)
+end
+
+---------------------------------------------------------------- TOOL DETECTION
+local function onCharacterChildAdded(child)
+	if not child:IsA("Tool") then
+		return
+	end
+
+	endBoost()
+
+	dbg("tool equipped:", child.Name)
+
+	lastToolChangeTime = os.clock()
+	purgeYoungEmotes()
+
+	local now = os.clock()
+
+	-- Equipping while airborne is not part of the sequence: it
+	-- ends the boost and disarms the abilities, so they must be
+	-- re-earned with a new emote → equip on the ground.
+	local state = humanoid and humanoid:GetState()
+	if state == Enum.HumanoidStateType.Jumping
+		or state == Enum.HumanoidStateType.Freefall
+		or not isGrounded() then
+
+		resetAbilities("tool equipped mid-air")
+
+		-- Close the emote window entirely. Otherwise the background
+		-- loop re-arms the abilities while the tool is still held,
+		-- because it does not check whether the player is airborne.
+		lastEmoteActiveTime = 0
+		lastEmoteStartTime = 0
+		table.clear(activeEmotes)
+
+		lastToolEquipTime = now
+		return
+	end
+
+	-- An "emote" that started less than EMOTE_LEAD_TIME before this
+	-- equip is the tool's equip animation, not a real emote: equip
+	-- animations begin a frame or two before the tool parents. Void
+	-- it so it can never open the arming window.
+	if lastEmoteStartTime > 0 and now - lastEmoteStartTime < EMOTE_LEAD_TIME then
+		lastEmoteStartTime = 0
+		dbg("voided equip-animation blip mistaken for emote")
+	end
+
+	-- Equipping a tool within the emote window arms both abilities.
+	-- A freshly started emote also counts even though it has not
+	-- settled yet: equipping interrupts the emote animation, so it
+	-- would never reach the settled state. Only emotes that started
+	-- at least EMOTE_LEAD_TIME before the equip count, which keeps
+	-- out equip animation blips that begin a frame or two before the
+	-- tool is parented.
+	local settledEmoteRecent = now - lastEmoteActiveTime <= EMOTE_WINDOW
+	local freshEmoteBeforeEquip = lastEmoteStartTime > 0
+		and now - lastEmoteStartTime <= EMOTE_WINDOW
+		and now - lastEmoteStartTime >= EMOTE_LEAD_TIME
+
+	if settledEmoteRecent or freshEmoteBeforeEquip then
+		boostArmed = true
+		-- The super jump arms with the sequence and stays available
+		-- for unlimited uses until the tool is unequipped.
+		superJumpArmed = true
+		armedTime = os.clock()
+		dbg("abilities armed")
+	else
+		-- Equipping the tool outside a fresh emote window is not part
+		-- of the sequence: clear any stale arming so the boost can
+		-- never be triggered by a later jump.
+		resetAbilities("tool equipped outside emote window")
+	end
+
+	lastToolEquipTime = os.clock()
+end
+
+local function onCharacterChildRemoved(child)
+	if not child:IsA("Tool") then
+		return
+	end
+
+	local now = os.clock()
+
+	-- A quick unequip (within QUICK_UNEQUIP_WINDOW of the equip that
+	-- armed the abilities) completes the sequence instead of
+	-- cancelling it: "emote → equip → quick unequip" arms the boost,
+	-- which can then be used with empty hands. A slower unequip still
+	-- ends the boost and disarms the abilities.
+	local quickUnequip = lastToolEquipTime > 0
+		and (now - lastToolEquipTime <= QUICK_UNEQUIP_WINDOW)
+		and (boostArmed or superJumpArmed)
+
+	endBoost()
+
+	if not quickUnequip then
+		resetAbilities("tool unequipped")
+	else
+		-- The quick unequip completes only the boost route: the
+		-- boost can be used with empty hands, but the super jump
+		-- always requires the full emote → equip sequence with the
+		-- tool still in hand when jumping against the wall.
+		superJumpArmed = false
+		dbg("quick unequip: boost stays armed, super jump disarmed")
+	end
+
+	lastToolChangeTime = now
+
+	lastToolEquipTime = 0
+end
+
+---------------------------------------------------------------- JUMP DETECTION
+local function onStateChanged(_, newState)
+	if newState == Enum.HumanoidStateType.Jumping
+		or newState == Enum.HumanoidStateType.Freefall
+		or newState == Enum.HumanoidStateType.Landed then
+
+		lastAirTime = os.clock()
+	end
+
+	if newState == Enum.HumanoidStateType.Jumping then
+		dbg("jump detected")
+
+		-- Do not check sideways movement immediately: Roblox may not
+		-- have updated MoveDirection yet. Check it during the next frames.
+		if boostArmed then
+			pendingSpeedJump = true
+			pendingSpeedJumpUntil = os.clock() + JUMP_DETECT_WINDOW
+		end
+
+		if superJumpArmed
+			and isHoldingTool()
+			and isBackToWall() then
+
+			superJump()
+		end
+	end
+
+	updateBoostSpeed()
+end
+
+---------------------------------------------------------------- BACKGROUND LOOP
+task.spawn(function()
+	while true do
+		task.wait(0.03)
+
+		camera = workspace.CurrentCamera
+
+		if not humanoid or not humanoid.Parent or humanoid.Health <= 0 then
+			continue
+		end
+
+		if not isGrounded() then
+			lastAirTime = os.clock()
+		end
+
+		-- Remember when a real emote was last playing. This opens the
+		-- tool window (EMOTE_WINDOW) for the arming steps. Only emotes
+		-- that have been playing for a moment count, so short tool
+		-- animation blips can never open the window.
+		if hasSettledEmote() then
+			lastEmoteActiveTime = os.clock()
+		end
+
+		-- Arming also applies when the tool is already equipped during
+		-- the emote window: no new equip event fires in that case, so
+		-- holding the tool counts as completing the equip step. A
+		-- freshly started emote counts even if it never settled, because
+		-- equipping interrupts the emote animation.
+		local now = os.clock()
+		local emoteWithinWindow =
+			(now - lastEmoteActiveTime <= EMOTE_WINDOW)
+			or (lastEmoteStartTime > 0
+				and now - lastEmoteStartTime >= EMOTE_LEAD_TIME
+				and now - lastEmoteStartTime <= EMOTE_WINDOW)
+
+		if isHoldingTool()
+			and emoteWithinWindow then
+
+			local reArmed = false
+
+			-- The boost re-arms whenever the tool is held inside the
+			-- emote window.
+			if not boostArmed then
+				boostArmed = true
+				reArmed = true
+			end
+
+			-- The super jump re-arms on a new emote even when the boost
+			-- is still armed, and stays armed until the tool is unequipped.
+			if not superJumpArmed then
+				superJumpArmed = true
+				reArmed = true
+			end
+
+			if reArmed then
+				armedTime = os.clock()
+				dbg("abilities armed (tool already equipped)")
+			end
+		end
+
+		-- Strict mode: unused boost arming expires, so the boost can
+		-- never trigger without a recent emote + tool sequence. The
+		-- super jump is different: once earned it stays armed for as
+		-- long as the tool is held, and only unequipping disarms it.
+		if boostArmed and os.clock() - armedTime > ARM_EXPIRE then
+			boostArmed = false
+			pendingSpeedJump = false
+			pendingSpeedJumpUntil = 0
+			dbg("boost arming expired")
+		end
+
+		-- Complete the boost jump check after Roblox updates movement.
+		if pendingSpeedJump then
+			local state = humanoid:GetState()
+			local airborne =
+				state == Enum.HumanoidStateType.Jumping
+				or state == Enum.HumanoidStateType.Freefall
+
+			if not airborne or os.clock() > pendingSpeedJumpUntil then
+				pendingSpeedJump = false
+			elseif isLockedMode()
+				and isMovingSideways() then
+
+				pendingSpeedJump = false
+				applyBoost()
+			end
+		end
+
+		-- Fall speed cap.
+		local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+		if hrp and hrp:IsA("BasePart")
+			and humanoid:GetState() == Enum.HumanoidStateType.Freefall
+			and hrp.AssemblyLinearVelocity.Y < -FALL_SPEED_CAP then
+
+			hrp.AssemblyLinearVelocity = Vector3.new(
+				hrp.AssemblyLinearVelocity.X,
+				-FALL_SPEED_CAP,
+				hrp.AssemblyLinearVelocity.Z
+			)
+		end
+
+		updateBoostSpeed()
+	end
+end)
+
+---------------------------------------------------------------- CHARACTER / RESPAWN
+local function onCharacterAdded(newCharacter)
+	disconnectAll()
+
+	character = newCharacter
+	humanoid = newCharacter:WaitForChild("Humanoid")
+	animator = humanoid:WaitForChild("Animator")
+
+	boostActive = false
+	baseWalkSpeed = humanoid.WalkSpeed
+	lastToolEquipTime = 0
+	lastToolChangeTime = 0
+	lastAirTime = 0
+	lastEmoteActiveTime = 0
+	lastEmoteStartTime = 0
+
+	resetAbilities("respawn")
+
+	addConnection(humanoid.StateChanged:Connect(onStateChanged))
+
+	addConnection(humanoid.Died:Connect(function()
+		boostActive = false
+		resetAbilities("died")
+		table.clear(activeEmotes)
+	end))
+
+	addConnection(animator.AnimationPlayed:Connect(onAnimationPlayed))
+
+	addConnection(newCharacter.ChildAdded:Connect(onCharacterChildAdded))
+	addConnection(newCharacter.ChildRemoved:Connect(onCharacterChildRemoved))
+end
+
+if player.Character then
+	onCharacterAdded(player.Character)
+end
+
+-- Keep the CharacterAdded connection out of the connections table:
+-- disconnectAll() runs on every respawn, and disconnecting this
+-- connection there would stop the script from ever re-running
+-- on later respawns.
+player.CharacterAdded:Connect(onCharacterAdded)
